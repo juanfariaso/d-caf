@@ -245,14 +245,13 @@ class DcafSystem:
             with self.logger.timing('Initializing PeTar'):
                 self._setup_petar()
 
+            stars = self.target_stars
+            if not hasattr(stars, "birth_time"):
+                stars.birth_time = -np.ones(len(stars)) | units.Myr
+
             if self.stellar_evolution:
                 with self.logger.timing('Initializing SeBa'):
                     self._setup_seba()
-
-                    stars = self.target_stars
-
-                    if not hasattr(stars, "birth_time"):
-                        stars.birth_time = -np.ones(len(stars)) | units.Myr
 
                     if not hasattr(stars, "initial_mass"):
                         stars.initial_mass = stars.mass.copy()
@@ -331,6 +330,9 @@ class DcafSystem:
                 if hasattr(stars, "radius"):
                     self.target_stars.radius = resume_match.radius
 
+                if hasattr(stars, "birth_time"):
+                    self.target_stars.birth_time = resume_match.birth_time
+
                 if self.stellar_evolution:
                     required_attrs = (
                         "birth_time",
@@ -352,7 +354,6 @@ class DcafSystem:
                             + ", ".join(missing)
                         )
 
-                    self.target_stars.birth_time = resume_match.birth_time
                     self.target_stars.initial_mass = resume_match.initial_mass
                     self.target_stars.in_seba = resume_match.in_seba
                     self.target_stars.stellar_type = resume_match.stellar_type
@@ -753,11 +754,11 @@ class DcafSystem:
             self.petar_code.particles.add_particles(stars)
             self.__inject_new_stars_energy(stars,U0=U0)
 
-            if self.stellar_evolution:
-                positions = get_key_positions(self.target_stars, stars.key)
-                target_new_stars = self.target_stars[positions]
+            positions = get_key_positions(self.target_stars, stars.key)
+            target_new_stars = self.target_stars[positions]
+            target_new_stars.birth_time = self.model_time
 
-                target_new_stars.birth_time = self.model_time
+            if self.stellar_evolution:
                 target_new_stars.initial_mass = target_new_stars.mass
 
                 #sanity check
