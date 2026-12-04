@@ -148,6 +148,7 @@ class StarFormationFramework :
 
         if len(stars) == 0:
             self.formation_sequence, self.formation_times = deque([]), deque([])
+            self.__setup_next_event()
             return
 
         # Instantaneous modes
@@ -155,6 +156,7 @@ class StarFormationFramework :
             (isinstance(sfr, str) and sfr.lower() in {"infty", "inf"})):
             self.formation_sequence = deque([stars.copy()])
             self.formation_times = deque([t0])
+            self.__setup_next_event()
             return
 
         if not hasattr(sfr, "unit"):

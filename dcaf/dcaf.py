@@ -602,8 +602,7 @@ class DcafSystem:
 ################ Secondary inner loop updating stellar evolution if necessary
             # Evolve dynamics up to t_stop if we actually need to advance time
             n_now = len(self.petar_code.particles)
-            # Evolve only if there is either a reasonable N or no stars (some codes allow)
-            if (time < t_stop) and (n_now >= 2 or n_now == 0):
+            if time < t_stop:
                 #Check the stellar evolution timestep if present.
                 while time < t_stop :
                     t_inner = t_stop # by default we just go to t_stop
@@ -619,9 +618,11 @@ class DcafSystem:
                                 )
                             t_inner = t_seba
 
-
-                    with self.logger.timing(f'[DCAF] Evolving to {t_inner} *******'):
-                        self.code.evolve_model(t_inner)
+                    # PeTar is not advanced for a single active star, but SeBa
+                    # still needs to advance its independent stellar clock.
+                    if n_now >= 2 or n_now == 0:
+                        with self.logger.timing(f'[DCAF] Evolving to {t_inner} *******'):
+                            self.code.evolve_model(t_inner)
 
                     time = t_inner
                     self.model_time = time
@@ -957,8 +958,13 @@ class DcafSystem:
           - From the first forming block onward, no two formation times may fall in the same dt_soft block.
         """
         dt_soft = self.converter.to_si(dt_soft_nb)
-        ftimes = getattr(self.framework, "formation_times", None)
-        if not ftimes or len(ftimes) == 0:
+        next_time = self.framework.get_next_formation_time()
+        queued_times = getattr(self.framework, "formation_times", None)
+        ftimes = [] if queued_times is None else list(queued_times)
+        if next_time is not None:
+            ftimes.insert(0, next_time)
+
+        if len(ftimes) == 0:
             raise ValueError("[DCAF][VALIDATOR] formation_times is empty.")
 
         ftimes = [ t.value_in(units.Myr) for t in ftimes ] | units.Myr
