@@ -29,6 +29,7 @@ from amuse.io import write_set_to_file
 from dcaf.utilities.parameters import get_default_configuration
 from dcaf.utilities.logger import setup_logger
 from dcaf.utilities.particles import get_key_positions
+from dcaf.analysis.multiples import find_binaries_for_seba
 
 from dcaf.io.restart import get_resume_state
 from dcaf.io.output import get_output_folders, find_snapshot_files
@@ -506,6 +507,29 @@ class DcafSystem:
         cfg = self.config["stellar_evolution"]
         self.seba_code.parameters.metallicity = cfg.metallicity
 
+    def _synchronize_seba_binaries(self):
+        """
+        [DOCS-REVIEW] Rebuild SeBa binary records from the current PeTar state.
+
+        The binary finder operates on PeTar particles because they carry the
+        current resolved phase-space state. The resulting child links are then
+        remapped by key to the persistent SeBa component particles.
+        """
+        binaries = find_binaries_for_seba(self.petar_code.particles)
+        if len(binaries) > 0:
+            primary_keys = [binary.child1.key for binary in binaries]
+            companion_keys = [binary.child2.key for binary in binaries]
+            primary_positions = get_key_positions(
+                self.seba_code.particles, primary_keys
+            )
+            companion_positions = get_key_positions(
+                self.seba_code.particles, companion_keys
+            )
+            binaries.child1 = list(self.seba_code.particles[primary_positions])
+            binaries.child2 = list(self.seba_code.particles[companion_positions])
+
+        binaries.synchronize_to(self.seba_code.binaries)
+
     def _setup_bridge(self):
         cfg = self.config["bridge"]
         if cfg.timestep is None:
@@ -609,7 +633,13 @@ class DcafSystem:
                     # If seba has a smaller timestep, we need to reduce the
                     # timestep.
                     if self.stellar_evolution and len(self.seba_code.particles)>0 :
-                        t_seba = self.model_time + min(self.seba_code.particles.time_step)
+                        seba_timestep = min(self.seba_code.particles.time_step)
+                        if len(self.seba_code.binaries) > 0:
+                            seba_timestep = min(
+                                seba_timestep,
+                                min(self.seba_code.binaries.time_step),
+                            )
+                        t_seba = self.model_time + seba_timestep
                         t_seba = self._ceil_to_block(t_seba)
                         if t_seba < t_stop: 
                             if t_seba <= self.model_time:
@@ -630,6 +660,7 @@ class DcafSystem:
                     # Sync stellar evolution with petar
                     if self.stellar_evolution and len(self.seba_code.particles) > 0:
                         with self.logger.timing('[DCAF][SeBa] syncing SE'):
+                            self._synchronize_seba_binaries()
                             self.seba_code.evolve_model(self.model_time)
 
                             # SeBa ->  target_stars

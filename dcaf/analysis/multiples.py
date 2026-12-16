@@ -206,7 +206,9 @@ def _merge_pairs_build_next_particles(live, pairs_ij):
 
     return next_parts, singles_idx
 
-def find_hierarchical_binaries(particles, k=20, a_min_ratio = 2):
+def find_hierarchical_binaries(
+    particles, k=20, a_min_ratio=2, max_levels=None
+):
     """
     Iterative rounds:
       - KD-tree on positions (pc)
@@ -221,6 +223,7 @@ def find_hierarchical_binaries(particles, k=20, a_min_ratio = 2):
     tree.make_leaves(N0)
     live = particles.copy()
     live_to_global = np.arange(N0, dtype=int)
+    levels = 0
 
     while len(live) > 1:
         N = len(live)
@@ -332,8 +335,67 @@ def find_hierarchical_binaries(particles, k=20, a_min_ratio = 2):
 
         live = next_live
         live_to_global = next_map
+        levels += 1
+
+        if max_levels is not None and levels >= max_levels:
+            break
 
     return live, tree, live_to_global
+
+
+def flatten_hierarchy_for_seba(stars, hierarchy):
+    """
+    [DOCS-REVIEW] Convert direct stellar pairs in a hierarchy into SeBa binaries.
+
+    Only hierarchy nodes whose two children are original stellar leaves are
+    returned. Outer hierarchy nodes are excluded because SeBa binaries require
+    two stellar component particles, not a stellar subsystem centre of mass.
+    """
+    if hierarchy.parents is None:
+        raise ValueError("Hierarchy has not been initialized.")
+
+    child1 = hierarchy.parents[:, 0]
+    child2 = hierarchy.parents[:, 1]
+    internal = (child1 >= 0) & (child2 >= 0)
+    direct_pairs = internal.copy()
+    direct_pairs[internal] &= (
+        (hierarchy.parents[child1[internal], 0] == -1)
+        & (hierarchy.parents[child2[internal], 0] == -1)
+    )
+
+    pair_nodes = np.where(direct_pairs)[0]
+    if len(pair_nodes) == 0:
+        return Particles()
+
+    primary_indices = child1[pair_nodes]
+    companion_indices = child2[pair_nodes]
+    if np.any(primary_indices >= len(stars)) or np.any(companion_indices >= len(stars)):
+        raise ValueError("Hierarchy leaf index does not exist in the supplied stars.")
+
+    member_indices = np.concatenate((primary_indices, companion_indices))
+    if len(np.unique(member_indices)) != len(member_indices):
+        raise ValueError("A stellar leaf appears in more than one direct binary.")
+
+    binaries = Particles(len(pair_nodes))
+    binaries.child1 = list(stars[primary_indices])
+    binaries.child2 = list(stars[companion_indices])
+    binaries.semi_major_axis = hierarchy.a[pair_nodes]
+    binaries.eccentricity = hierarchy.e[pair_nodes]
+    return binaries
+
+
+def find_binaries_for_seba(stars, k=20, a_min_ratio=2):
+    """
+    [DOCS-REVIEW] Identify direct stellar binaries and return SeBa-ready records.
+
+    This is the runtime adapter for the existing hierarchical finder. It keeps
+    only direct leaf-leaf pairs from the resulting hierarchy.
+    """
+    _, hierarchy, _ = find_hierarchical_binaries(
+        stars, k=k, a_min_ratio=a_min_ratio, max_levels=1
+    )
+    return flatten_hierarchy_for_seba(stars, hierarchy)
+
 
 def load_system_tree(path):
     """Load a saved multiples tree (<basename>_mult.npz) into a SystemTree."""
