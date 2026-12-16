@@ -29,10 +29,14 @@ from amuse.io import write_set_to_file
 from dcaf.utilities.parameters import get_default_configuration
 from dcaf.utilities.logger import setup_logger
 from dcaf.utilities.particles import get_key_positions
-from dcaf.analysis.multiples import find_binaries_for_seba
+from dcaf.analysis.multiples import (
+    find_binaries_for_seba,
+    get_orbital_parameters,
+)
 
 from dcaf.io.restart import get_resume_state
 from dcaf.io.output import (
+    append_binary_event,
     append_merger_event,
     copy_merger_events,
     find_snapshot_files,
@@ -154,6 +158,7 @@ class DcafSystem:
         self.seba_code = None
         self.bridge_code = None
         self.code = None
+        self._seba_binary_registry = {}
 
         # Particle channel
         self._channel_code_to_mem = None
@@ -548,19 +553,137 @@ class DcafSystem:
 
     def _synchronize_seba_binaries(self):
         """
-        [DOCS-REVIEW] Rebuild SeBa binary records from the current PeTar state.
+        [DOCS-REVIEW] Synchronize persistent SeBa binaries with PeTar pairs.
 
-        The binary finder operates on PeTar particles because they carry the
-        current resolved phase-space state. The resulting child links are then
-        remapped by key to the persistent SeBa component particles.
+        The binary finder provides current pair membership and orbital
+        properties. Existing pairs keep their SeBa binary records; only newly
+        identified pairs receive new records.
         """
-        binaries = find_binaries_for_seba(self.petar_code.particles)
+        identified_binaries = find_binaries_for_seba(self.petar_code.particles)
+        component_keys = identified_binaries["component_keys"]
+        pair_keys = [
+            tuple(int(component_key) for component_key in pair)
+            for pair in component_keys
+        ]
+        if len(pair_keys) != len(set(pair_keys)):
+            raise RuntimeError("[DCAF][SEBA] Duplicate identified binary pairs.")
+
+        identified_pairs = set(pair_keys)
+        registered_pairs = set(self._seba_binary_registry)
+        missing_pairs = registered_pairs - identified_pairs
+        if missing_pairs:
+            removed_binary_keys = [
+                self._seba_binary_registry[pair]["seba_binary_key"]
+                for pair in missing_pairs
+            ]
+            removed_positions = get_key_positions(
+                self.seba_code.binaries, removed_binary_keys
+            )
+            self.seba_code.binaries.remove_particles(
+                self.seba_code.binaries[removed_positions]
+            )
+            for pair in missing_pairs:
+                del self._seba_binary_registry[pair]
+
+        new_indices = [
+            i for i, pair in enumerate(pair_keys)
+            if pair not in self._seba_binary_registry
+        ]
+        if new_indices:
+            new_binaries = Particles(len(new_indices))
+            new_component_keys = component_keys[new_indices]
+            primary_positions = get_key_positions(
+                self.seba_code.particles, new_component_keys[:, 0]
+            )
+            companion_positions = get_key_positions(
+                self.seba_code.particles, new_component_keys[:, 1]
+            )
+            new_binaries.child1 = list(self.seba_code.particles[primary_positions])
+            new_binaries.child2 = list(
+                self.seba_code.particles[companion_positions]
+            )
+            new_binaries.semi_major_axis = identified_binaries[
+                "semi_major_axes"
+            ][new_indices]
+            new_binaries.eccentricity = identified_binaries["eccentricities"][
+                new_indices
+            ]
+            added_binaries = self.seba_code.binaries.add_particles(new_binaries)
+            for binary in added_binaries:
+                pair = tuple(sorted((int(binary.child1.key), int(binary.child2.key))))
+                if pair not in identified_pairs:
+                    raise RuntimeError(
+                        "[DCAF][SEBA] SeBa created an unidentified binary pair."
+                    )
+                if pair in self._seba_binary_registry:
+                    raise RuntimeError(
+                        "[DCAF][SEBA] Duplicate SeBa binary registry entry."
+                    )
+                pair_index = pair_keys.index(pair)
+                self._seba_binary_registry[pair] = {
+                    "seba_binary_key": int(binary.key),
+                    "semi_major_axis": identified_binaries["semi_major_axes"][
+                        pair_index
+                    ],
+                    "eccentricity": identified_binaries["eccentricities"][
+                        pair_index
+                    ],
+                }
+
         binary_states = {}
-        for binary in binaries:
-            child1 = binary.child1
-            child2 = binary.child2
+        for i, pair in enumerate(component_keys):
+            child_positions = get_key_positions(
+                self.petar_code.particles, pair
+            )
+            child1, child2 = self.petar_code.particles[child_positions]
             total_mass = child1.mass + child2.mass
-            key = tuple(sorted((int(child1.key), int(child2.key))))
+            key = pair_keys[i]
+            registry_state = self._seba_binary_registry[key]
+            binary_position = get_key_positions(
+                self.seba_code.binaries, [registry_state["seba_binary_key"]]
+            )
+            seba_binary = self.seba_code.binaries[binary_position[0]]
+            seba_component_positions = get_key_positions(
+                self.seba_code.particles, key
+            )
+            seba_child1, seba_child2 = self.seba_code.particles[
+                seba_component_positions
+            ]
+            relative_position = child1.position - child2.position
+            relative_velocity = child1.velocity - child2.velocity
+            position_values = relative_position.value_in(units.m)
+            velocity_values = relative_velocity.value_in(units.m / units.s)
+            separation = np.linalg.norm(position_values)
+            angular_momentum = np.cross(position_values, velocity_values)
+            angular_momentum_norm = np.linalg.norm(angular_momentum)
+            if separation == 0 or angular_momentum_norm == 0:
+                raise RuntimeError(
+                    "[DCAF][SEBA] Can not preserve the orbital geometry of a "
+                    "degenerate binary."
+                )
+
+            gravitational_parameter = (
+                G * total_mass
+            ).value_in(units.m**3 / units.s**2)
+            eccentricity_vector = (
+                (np.dot(velocity_values, velocity_values)
+                 - gravitational_parameter / separation) * position_values
+                - np.dot(position_values, velocity_values) * velocity_values
+            ) / gravitational_parameter
+            eccentricity = np.linalg.norm(eccentricity_vector)
+            angular_momentum_direction = angular_momentum / angular_momentum_norm
+            if eccentricity > 1.0e-10:
+                periapsis_direction = eccentricity_vector / eccentricity
+            else:
+                periapsis_direction = position_values / separation
+            transverse_direction = np.cross(
+                angular_momentum_direction, periapsis_direction
+            )
+            transverse_direction /= np.linalg.norm(transverse_direction)
+            true_anomaly = np.arctan2(
+                np.dot(position_values, transverse_direction),
+                np.dot(position_values, periapsis_direction),
+            )
             binary_states[key] = {
                 "position": (
                     child1.mass * child1.position + child2.mass * child2.position
@@ -569,22 +692,35 @@ class DcafSystem:
                     child1.mass * child1.velocity + child2.mass * child2.velocity
                 ) / total_mass,
                 "binding_energy": -G * child1.mass * child2.mass / (
-                    2 * binary.semi_major_axis
+                    2 * registry_state["semi_major_axis"]
                 ),
+                "relative_position": relative_position,
+                "relative_velocity": relative_velocity,
+                "semi_major_axis": registry_state["semi_major_axis"],
+                "eccentricity": registry_state["eccentricity"],
+                "masses": (seba_child1.mass, seba_child2.mass),
+                "binary_type": seba_binary.binary_type,
+                "mass_transfer_type": seba_binary.mass_transfer_type,
+                "petar_semi_major_axis": identified_binaries["semi_major_axes"][i],
+                "petar_eccentricity": identified_binaries["eccentricities"][i],
+                "petar_orbit_changed": (
+                    not np.isclose(
+                        identified_binaries["semi_major_axes"][i].value_in(units.AU),
+                        registry_state["semi_major_axis"].value_in(units.AU),
+                        rtol=1.0e-8,
+                        atol=0.0,
+                    )
+                    or not np.isclose(
+                        identified_binaries["eccentricities"][i],
+                        registry_state["eccentricity"],
+                        rtol=1.0e-8,
+                        atol=1.0e-10,
+                    )
+                ),
+                "periapsis_direction": periapsis_direction,
+                "transverse_direction": transverse_direction,
+                "true_anomaly": true_anomaly,
             }
-        if len(binaries) > 0:
-            primary_keys = [binary.child1.key for binary in binaries]
-            companion_keys = [binary.child2.key for binary in binaries]
-            primary_positions = get_key_positions(
-                self.seba_code.particles, primary_keys
-            )
-            companion_positions = get_key_positions(
-                self.seba_code.particles, companion_keys
-            )
-            binaries.child1 = list(self.seba_code.particles[primary_positions])
-            binaries.child2 = list(self.seba_code.particles[companion_positions])
-
-        binaries.synchronize_to(self.seba_code.binaries)
         return binary_states
 
     def _replay_merger_events(self, merger_events):
@@ -654,6 +790,21 @@ class DcafSystem:
             if len(matching_binaries) > 1:
                 raise RuntimeError(
                     "[DCAF][SEBA] Duplicate SeBa binary records for merger."
+                )
+            registry_state = self._seba_binary_registry.pop(
+                binary_key, None
+            )
+            if registry_state is None:
+                raise RuntimeError(
+                    "[DCAF][SEBA] Merged binary is missing from the registry."
+                )
+            if (
+                matching_binaries
+                and int(seba_binaries[matching_binaries[0]].key)
+                != registry_state["seba_binary_key"]
+            ):
+                raise RuntimeError(
+                    "[DCAF][SEBA] Registry key does not match the SeBa binary."
                 )
 
             consumed_target.is_active = False
@@ -834,6 +985,217 @@ class DcafSystem:
                             binary_states = self._synchronize_seba_binaries()
                             self.seba_code.evolve_model(self.model_time)
                             self._handle_seba_mergers(binary_states)
+
+                            # Choose one internal orbit while always retaining
+                            # PeTar's center-of-mass trajectory.
+                            for binary_key, state in binary_states.items():
+                                if binary_key not in self._seba_binary_registry:
+                                    continue
+
+                                registry_state = self._seba_binary_registry[
+                                    binary_key
+                                ]
+                                binary_position = get_key_positions(
+                                    self.seba_code.binaries,
+                                    [registry_state["seba_binary_key"]],
+                                )
+                                seba_binary = self.seba_code.binaries[
+                                    binary_position[0]
+                                ]
+                                post_semi_major_axis = seba_binary.semi_major_axis
+                                post_eccentricity = seba_binary.eccentricity
+                                component_positions = get_key_positions(
+                                    self.seba_code.particles, binary_key
+                                )
+                                child1, child2 = self.seba_code.particles[
+                                    component_positions
+                                ]
+                                seba_interaction = (
+                                    seba_binary.binary_type > 2
+                                    or seba_binary.mass_transfer_type != 0
+                                )
+
+                                if not seba_interaction:
+                                    accepted_semi_major_axis, accepted_eccentricity, _, _, _ = (
+                                        get_orbital_parameters(
+                                            state["relative_position"],
+                                            state["relative_velocity"],
+                                            child1.mass,
+                                            child2.mass,
+                                        )
+                                    )
+                                    if (
+                                        accepted_semi_major_axis <= 0 | units.m
+                                        or accepted_eccentricity < 0.0
+                                        or accepted_eccentricity >= 1.0
+                                    ):
+                                        raise RuntimeError(
+                                            "[DCAF][SEBA] PeTar produced a non-elliptic "
+                                            "binary orbit."
+                                        )
+                                    seba_binary.semi_major_axis = accepted_semi_major_axis
+                                    seba_binary.eccentricity = accepted_eccentricity
+                                    registry_state["semi_major_axis"] = accepted_semi_major_axis
+                                    registry_state["eccentricity"] = accepted_eccentricity
+                                    continue
+
+                                if (
+                                    post_semi_major_axis <= 0 | units.m
+                                    or post_eccentricity < 0.0
+                                    or post_eccentricity >= 1.0
+                                ):
+                                    raise RuntimeError(
+                                        "[DCAF][SEBA] Can not resolve a non-elliptic "
+                                        "SeBa binary orbit."
+                                    )
+                                total_mass = child1.mass + child2.mass
+                                semi_latus_rectum = post_semi_major_axis * (
+                                    1.0 - post_eccentricity**2
+                                )
+                                relative_distance = semi_latus_rectum / (
+                                    1.0 + post_eccentricity
+                                    * np.cos(state["true_anomaly"])
+                                )
+                                relative_position = relative_distance * (
+                                    np.cos(state["true_anomaly"])
+                                    * state["periapsis_direction"]
+                                    + np.sin(state["true_anomaly"])
+                                    * state["transverse_direction"]
+                                )
+                                relative_speed = (
+                                    G * total_mass / semi_latus_rectum
+                                ).sqrt()
+                                relative_velocity = relative_speed * (
+                                    -np.sin(state["true_anomaly"])
+                                    * state["periapsis_direction"]
+                                    + (
+                                        post_eccentricity
+                                        + np.cos(state["true_anomaly"])
+                                    )
+                                    * state["transverse_direction"]
+                                )
+                                child1_position = state["position"] + (
+                                    child2.mass / total_mass * relative_position
+                                )
+                                child2_position = child1_position - relative_position
+                                child1_velocity = state["velocity"] + (
+                                    child2.mass / total_mass * relative_velocity
+                                )
+                                child2_velocity = child1_velocity - relative_velocity
+
+                                target_positions = get_key_positions(
+                                    self.target_stars, binary_key
+                                )
+                                target_pair = self.target_stars[target_positions]
+                                target_pair[0].position = child1_position
+                                target_pair[1].position = child2_position
+                                target_pair[0].velocity = child1_velocity
+                                target_pair[1].velocity = child2_velocity
+
+                                petar_positions = get_key_positions(
+                                    self.petar_code.particles, binary_key
+                                )
+                                petar_pair = self.petar_code.particles[
+                                    petar_positions
+                                ]
+                                petar_pair[0].position = child1_position
+                                petar_pair[1].position = child2_position
+                                petar_pair[0].velocity = child1_velocity
+                                petar_pair[1].velocity = child2_velocity
+
+                                post_binding_energy = -G * child1.mass * child2.mass / (
+                                    2.0 * post_semi_major_axis
+                                )
+                                binding_energy_change = (
+                                    post_binding_energy - state["binding_energy"]
+                                )
+                                self._energy_budgets[3] += binding_energy_change
+                                registry_state["semi_major_axis"] = post_semi_major_axis
+                                registry_state["eccentricity"] = post_eccentricity
+
+                                event_type = "orbit_update"
+                                if state["petar_orbit_changed"]:
+                                    event_type = "orbit_conflict"
+                                    self.logger.warning(
+                                        "[DCAF][SEBA] PeTar and SeBa both changed "
+                                        f"the orbit of binary {binary_key}; retaining "
+                                        "the SeBa internal orbit."
+                                    )
+                                append_binary_event(
+                                    self.output_folder,
+                                    {
+                                        "event_type": event_type,
+                                        "time_myr": float(
+                                            self.model_time.value_in(units.Myr)
+                                        ),
+                                        "component_keys": list(binary_key),
+                                        "seba_binary_key": registry_state[
+                                            "seba_binary_key"
+                                        ],
+                                        "authority": "seba",
+                                        "binary_type_before": int(
+                                            state["binary_type"]
+                                        ),
+                                        "binary_type_after": int(
+                                            seba_binary.binary_type
+                                        ),
+                                        "mass_transfer_type_before": int(
+                                            state["mass_transfer_type"]
+                                        ),
+                                        "mass_transfer_type_after": int(
+                                            seba_binary.mass_transfer_type
+                                        ),
+                                        "masses_before_msun": [
+                                            float(
+                                                mass.value_in(units.MSun)
+                                            )
+                                            for mass in state["masses"]
+                                        ],
+                                        "masses_after_msun": [
+                                            float(child1.mass.value_in(units.MSun)),
+                                            float(child2.mass.value_in(units.MSun)),
+                                        ],
+                                        "semi_major_axis_before_au": float(
+                                            state["semi_major_axis"].value_in(units.AU)
+                                        ),
+                                        "eccentricity_before": float(
+                                            state["eccentricity"]
+                                        ),
+                                        "petar_semi_major_axis_au": float(
+                                            state["petar_semi_major_axis"].value_in(
+                                                units.AU
+                                            )
+                                        ),
+                                        "petar_eccentricity": float(
+                                            state["petar_eccentricity"]
+                                        ),
+                                        "seba_semi_major_axis_au": float(
+                                            post_semi_major_axis.value_in(units.AU)
+                                        ),
+                                        "seba_eccentricity": float(
+                                            post_eccentricity
+                                        ),
+                                        "petar_relative_position_au": list(
+                                            state["relative_position"].value_in(
+                                                units.AU
+                                            )
+                                        ),
+                                        "petar_relative_velocity_kms": list(
+                                            state["relative_velocity"].value_in(
+                                                units.kms
+                                            )
+                                        ),
+                                        "seba_relative_position_au": list(
+                                            relative_position.value_in(units.AU)
+                                        ),
+                                        "seba_relative_velocity_kms": list(
+                                            relative_velocity.value_in(units.kms)
+                                        ),
+                                        "binding_energy_change_joule": float(
+                                            binding_energy_change.value_in(units.J)
+                                        ),
+                                    },
+                                )
 
                             # SeBa ->  target_stars
                             seba_stars = self.seba_code.particles

@@ -7,28 +7,38 @@ from amuse.io import read_set_from_file
 from amuse.units import units
 
 
-MERGER_EVENTS_FILENAME = "mergers.jsonl"
+BINARY_EVENTS_FILENAME = "binary_events.jsonl"
+LEGACY_MERGER_EVENTS_FILENAME = "mergers.jsonl"
+
+
+def binary_events_path(source_folder):
+    return os.path.join(source_folder, BINARY_EVENTS_FILENAME)
 
 
 def merger_events_path(source_folder):
-    return os.path.join(source_folder, MERGER_EVENTS_FILENAME)
+    """
+    [DOCS-REVIEW] Return the path used by merger histories before binary events.
+    """
+    return os.path.join(source_folder, LEGACY_MERGER_EVENTS_FILENAME)
 
 
-def append_merger_event(output_folder, event):
+def append_binary_event(output_folder, event):
     """
-    [DOCS-REVIEW] Append one persistent stellar-merger event to an output segment.
+    [DOCS-REVIEW] Append one persistent binary-evolution event to an output segment.
     """
-    path = merger_events_path(output_folder)
+    if "event_type" not in event:
+        raise ValueError("Binary event must define an event_type.")
+    path = binary_events_path(output_folder)
     with open(path, "a") as handle:
         json.dump(event, handle, sort_keys=True)
         handle.write("\n")
 
 
-def load_merger_events(source_folder, model_time=None):
+def load_binary_events(source_folder, model_time=None):
     """
-    [DOCS-REVIEW] Load merger events, optionally stopping at `model_time`.
+    [DOCS-REVIEW] Load binary events, optionally stopping at `model_time`.
     """
-    path = merger_events_path(source_folder)
+    path = binary_events_path(source_folder)
     if not os.path.exists(path):
         return []
 
@@ -41,21 +51,14 @@ def load_merger_events(source_folder, model_time=None):
                 event = json.loads(line)
             except json.JSONDecodeError as error:
                 raise ValueError(
-                    f"Invalid merger event in '{path}' at line {line_number}."
+                    f"Invalid binary event in '{path}' at line {line_number}."
                 ) from error
 
-            required = {
-                "time_myr",
-                "consumed_key",
-                "survivor_key",
-                "consumed_index",
-                "survivor_index",
-                "binding_energy_joule",
-            }
+            required = {"event_type", "time_myr"}
             missing = required.difference(event)
             if missing:
                 raise ValueError(
-                    f"Merger event in '{path}' at line {line_number} is missing: "
+                    f"Binary event in '{path}' at line {line_number} is missing: "
                     + ", ".join(sorted(missing))
                 )
 
@@ -68,15 +71,89 @@ def load_merger_events(source_folder, model_time=None):
     return events
 
 
-def copy_merger_events(source_folder, output_folder):
+def copy_binary_events(source_folder, output_folder):
     """
-    [DOCS-REVIEW] Copy cumulative merger history into a resumed output segment.
+    [DOCS-REVIEW] Copy cumulative binary history into a resumed output segment.
     """
-    source = merger_events_path(source_folder)
-    destination = merger_events_path(output_folder)
+    source = binary_events_path(source_folder)
+    destination = binary_events_path(output_folder)
     if os.path.exists(source) and not os.path.exists(destination):
         with open(source) as source_handle, open(destination, "w") as destination_handle:
             destination_handle.write(source_handle.read())
+
+
+def append_merger_event(output_folder, event):
+    """
+    [DOCS-REVIEW] Append one merger record to the shared binary event history.
+    """
+    event = dict(event)
+    event["event_type"] = "merger"
+    append_binary_event(output_folder, event)
+
+
+def load_merger_events(source_folder, model_time=None):
+    """
+    [DOCS-REVIEW] Load merger records from the shared binary event history.
+    """
+    merger_events = []
+    required = {
+        "consumed_key",
+        "survivor_key",
+        "consumed_index",
+        "survivor_index",
+        "binding_energy_joule",
+    }
+    for event in load_binary_events(source_folder, model_time):
+        if event["event_type"] != "merger":
+            continue
+        missing = required.difference(event)
+        if missing:
+            raise ValueError(
+                "Merger event is missing: " + ", ".join(sorted(missing))
+            )
+        merger_events.append(event)
+
+    if merger_events or os.path.exists(binary_events_path(source_folder)):
+        return merger_events
+
+    path = merger_events_path(source_folder)
+    if not os.path.exists(path):
+        return merger_events
+    with open(path) as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Invalid legacy merger event in '{path}' at line {line_number}."
+                ) from error
+            missing = required.difference(event)
+            if missing:
+                raise ValueError(
+                    f"Legacy merger event in '{path}' at line {line_number} is "
+                    "missing: " + ", ".join(sorted(missing))
+                )
+            if model_time is not None and event["time_myr"] > model_time.value_in(
+                units.Myr
+            ):
+                continue
+            event["event_type"] = "merger"
+            merger_events.append(event)
+    return merger_events
+
+
+def copy_merger_events(source_folder, output_folder):
+    """
+    [DOCS-REVIEW] Copy shared binary history into a resumed output segment.
+    """
+    copy_binary_events(source_folder, output_folder)
+    destination = binary_events_path(output_folder)
+    if os.path.exists(destination):
+        return
+    for event in load_merger_events(source_folder):
+        append_binary_event(output_folder, event)
 
 
 def snapshot_filename(snapshot_index, source_folder="dcaf_output", snapshot_basename="stars_"):

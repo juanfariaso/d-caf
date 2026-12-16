@@ -7,11 +7,11 @@ from dcaf.analysis.multiples import (
     SystemTree,
     find_binaries_for_seba,
     find_hierarchical_binaries,
-    flatten_hierarchy_for_seba,
+    get_direct_binary_identifications,
 )
 
 
-def test_flatten_hierarchy_for_seba_keeps_only_direct_stellar_pairs():
+def test_direct_binary_identifications_keep_only_direct_stellar_pairs():
     stars = Particles(3)
     stars.mass = [2.0, 1.0, 0.5] | units.MSun
 
@@ -26,13 +26,12 @@ def test_flatten_hierarchy_for_seba_keeps_only_direct_stellar_pairs():
         -1.0 | (units.MSun * units.kms**2), 20.0 | units.yr, 0.25,
     )
 
-    binaries = flatten_hierarchy_for_seba(stars, hierarchy)
+    binaries = get_direct_binary_identifications(stars, hierarchy)
 
-    assert len(binaries) == 1
-    assert binaries[0].child1.key == stars[0].key
-    assert binaries[0].child2.key == stars[1].key
-    assert binaries[0].semi_major_axis == 1.0 | units.AU
-    assert binaries[0].eccentricity == 0.2
+    assert len(binaries["component_keys"]) == 1
+    assert set(binaries["component_keys"][0]) == set(stars.key[:2])
+    assert binaries["semi_major_axes"][0] == 1.0 | units.AU
+    assert binaries["eccentricities"][0] == 0.2
 
 
 def test_find_binaries_for_seba_returns_bound_pair():
@@ -43,10 +42,10 @@ def test_find_binaries_for_seba_returns_bound_pair():
 
     binaries = find_binaries_for_seba(stars)
 
-    assert len(binaries) == 1
-    assert {binaries[0].child1.key, binaries[0].child2.key} == set(stars.key)
-    assert binaries[0].semi_major_axis == 0.5 | units.AU
-    assert np.isclose(binaries[0].eccentricity, 1.0)
+    assert len(binaries["component_keys"]) == 1
+    assert set(binaries["component_keys"][0]) == set(stars.key)
+    assert binaries["semi_major_axes"][0] == 0.5 | units.AU
+    assert np.isclose(binaries["eccentricities"][0], 1.0)
 
 
 def test_hierarchy_finder_can_stop_after_one_pairing_layer():

@@ -1,6 +1,5 @@
 import os
 import numpy as np
-from dataclasses import dataclass
 from scipy.spatial import cKDTree
 from amuse.units import units, constants
 from amuse.datamodel import Particles
@@ -343,13 +342,16 @@ def find_hierarchical_binaries(
     return live, tree, live_to_global
 
 
-def flatten_hierarchy_for_seba(stars, hierarchy):
+def get_direct_binary_identifications(stars, hierarchy):
     """
-    [DOCS-REVIEW] Convert direct stellar pairs in a hierarchy into SeBa binaries.
+    [DOCS-REVIEW] Extract direct stellar pairs from a hierarchy.
 
     Only hierarchy nodes whose two children are original stellar leaves are
-    returned. Outer hierarchy nodes are excluded because SeBa binaries require
-    two stellar component particles, not a stellar subsystem centre of mass.
+    retained. Outer hierarchy nodes are excluded because their children are
+    stellar subsystems rather than resolved stellar components.
+
+    Returns:
+        dict: Aligned arrays of component keys and orbital properties.
     """
     if hierarchy.parents is None:
         raise ValueError("Hierarchy has not been initialized.")
@@ -365,7 +367,14 @@ def flatten_hierarchy_for_seba(stars, hierarchy):
 
     pair_nodes = np.where(direct_pairs)[0]
     if len(pair_nodes) == 0:
-        return Particles()
+        return {
+            "component_keys": np.empty((0, 2), dtype=np.asarray(stars.key).dtype),
+            "semi_major_axes": [] | units.AU,
+            "eccentricities": np.empty(0),
+            "binding_energies": [] | (units.MSun * units.kms**2),
+            "periods": [] | units.Myr,
+            "mass_ratios": np.empty(0),
+        }
 
     primary_indices = child1[pair_nodes]
     companion_indices = child2[pair_nodes]
@@ -376,25 +385,35 @@ def flatten_hierarchy_for_seba(stars, hierarchy):
     if len(np.unique(member_indices)) != len(member_indices):
         raise ValueError("A stellar leaf appears in more than one direct binary.")
 
-    binaries = Particles(len(pair_nodes))
-    binaries.child1 = list(stars[primary_indices])
-    binaries.child2 = list(stars[companion_indices])
-    binaries.semi_major_axis = hierarchy.a[pair_nodes]
-    binaries.eccentricity = hierarchy.e[pair_nodes]
-    return binaries
+    component_keys = np.column_stack((
+        np.asarray(stars.key)[primary_indices],
+        np.asarray(stars.key)[companion_indices],
+    ))
+    component_keys.sort(axis=1)
+    return {
+        "component_keys": component_keys,
+        "semi_major_axes": hierarchy.a[pair_nodes],
+        "eccentricities": hierarchy.e[pair_nodes],
+        "binding_energies": hierarchy.Ebind[pair_nodes],
+        "periods": hierarchy.P[pair_nodes],
+        "mass_ratios": hierarchy.q[pair_nodes],
+    }
 
 
 def find_binaries_for_seba(stars, k=20, a_min_ratio=2):
     """
-    [DOCS-REVIEW] Identify direct stellar binaries and return SeBa-ready records.
+    [DOCS-REVIEW] Identify direct stellar binaries and their orbital properties.
 
-    This is the runtime adapter for the existing hierarchical finder. It keeps
-    only direct leaf-leaf pairs from the resulting hierarchy.
+    This is the runtime adapter for the existing hierarchical finder. It does
+    not create SeBa binary particles or assign SeBa identities.
+
+    Returns:
+        dict: Aligned arrays of direct-pair keys and orbital properties.
     """
     _, hierarchy, _ = find_hierarchical_binaries(
         stars, k=k, a_min_ratio=a_min_ratio, max_levels=1
     )
-    return flatten_hierarchy_for_seba(stars, hierarchy)
+    return get_direct_binary_identifications(stars, hierarchy)
 
 
 def load_system_tree(path):

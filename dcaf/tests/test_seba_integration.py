@@ -9,8 +9,10 @@ from amuse.units import constants
 from amuse.units import nbody_system
 from amuse.units import units
 
+from dcaf.analysis.multiples import get_orbital_parameters
 from dcaf.dcaf import DcafSystem
 from dcaf.framework.starformation import StarFormationFramework
+from dcaf.io.output import load_binary_events
 from dcaf.utilities.parameters import get_default_configuration
 
 
@@ -139,15 +141,124 @@ def test_active_petar_binary_is_registered_with_seba(tmp_path):
 
         assert len(system.seba_code.binaries) == 1
         binary = system.seba_code.binaries[0]
+        binary_key = binary.key
         assert {binary.child1.key, binary.child2.key} == set(
             system.petar_code.particles.key
         )
 
+        system._synchronize_seba_binaries()
+        assert system.seba_code.binaries[0].key == binary_key
+
         system.evolve_model(system.model_time + (0.0001 | units.Myr))
 
         assert len(system.seba_code.binaries) == 1
+        assert system.seba_code.binaries[0].key == binary_key
         assert system.seba_code.binaries[0].age > 0 | units.Myr
         assert system.seba_code.model_time == system.model_time
+    finally:
+        if system.seba_code is not None:
+            system.seba_code.stop()
+        if system.petar_code is not None:
+            system.petar_code.stop()
+
+
+def test_binary_interaction_updates_resolved_orbit_from_seba(tmp_path):
+    pytest.importorskip("amuse.community.petar.interface")
+
+    class Formation(StarFormationFramework):
+        def form_stars(self, active_stars):
+            return self.extract_next_event()
+
+    stars = Particles(2)
+    stars.mass = [10.0, 8.0] | units.MSun
+    stars.radius = [1.0, 1.0] | units.RSun
+    separation = 3.0 | units.RSun
+    relative_velocity = (constants.G * stars.mass.sum() / separation).sqrt()
+    stars.position = [
+        [
+            (-stars.mass[1] / stars.mass.sum() * separation).value_in(units.parsec),
+            0.0,
+            0.0,
+        ],
+        [
+            (stars.mass[0] / stars.mass.sum() * separation).value_in(units.parsec),
+            0.0,
+            0.0,
+        ],
+    ] | units.parsec
+    stars.velocity = [
+        [
+            0.0,
+            (stars.mass[1] / stars.mass.sum() * relative_velocity).value_in(
+                units.kms
+            ),
+            0.0,
+        ],
+        [
+            0.0,
+            (-stars.mass[0] / stars.mass.sum() * relative_velocity).value_in(
+                units.kms
+            ),
+            0.0,
+        ],
+    ] | units.kms
+    framework = Formation(
+        stars,
+        star_formation_rate=30 | (units.MSun / units.Myr),
+        nstart=2,
+    )
+
+    converter = nbody_system.nbody_to_si(18 | units.MSun, 0.01 | units.parsec)
+    config = get_default_configuration()
+    config["petar"].number_of_workers = 1
+    config["petar"].redirection = "file"
+    config["petar"].dt_soft = 2**-8 | nbody_system.time
+
+    system = DcafSystem(
+        framework,
+        config=config,
+        converter=converter,
+        output_folder=str(tmp_path),
+        stellar_evolution=True,
+        log_level="warning",
+    )
+    system.dt_out = 2 | units.Myr
+
+    try:
+        system.initialize_system()
+
+        class NoOpDynamics:
+            def evolve_model(self, time):
+                pass
+
+        # This test isolates the SeBa-to-PeTar coordinate update. Evolving a
+        # 3-Rsun binary directly with PeTar for one Myr is not a practical
+        # regression-test timescale.
+        system.code = NoOpDynamics()
+        system.evolve_model(1 | units.Myr)
+
+        assert len(system.seba_code.binaries) == 1
+        seba_binary = system.seba_code.binaries[0]
+        assert seba_binary.mass_transfer_type > 0
+
+        resolved = system.petar_code.particles
+        semi_major_axis, eccentricity, _, _, _ = get_orbital_parameters(
+            resolved[0].position - resolved[1].position,
+            resolved[0].velocity - resolved[1].velocity,
+            resolved[0].mass,
+            resolved[1].mass,
+        )
+        assert np.isclose(
+            semi_major_axis.value_in(units.RSun),
+            seba_binary.semi_major_axis.value_in(units.RSun),
+            rtol=1.0e-6,
+        )
+        assert np.isclose(eccentricity, seba_binary.eccentricity, rtol=1.0e-6)
+
+        events = load_binary_events(tmp_path)
+        assert len(events) == 1
+        assert events[0]["event_type"] == "orbit_update"
+        assert events[0]["authority"] == "seba"
     finally:
         if system.seba_code is not None:
             system.seba_code.stop()
