@@ -1,8 +1,82 @@
 import glob
+import json
 import os
 import re
 
 from amuse.io import read_set_from_file
+from amuse.units import units
+
+
+MERGER_EVENTS_FILENAME = "mergers.jsonl"
+
+
+def merger_events_path(source_folder):
+    return os.path.join(source_folder, MERGER_EVENTS_FILENAME)
+
+
+def append_merger_event(output_folder, event):
+    """
+    [DOCS-REVIEW] Append one persistent stellar-merger event to an output segment.
+    """
+    path = merger_events_path(output_folder)
+    with open(path, "a") as handle:
+        json.dump(event, handle, sort_keys=True)
+        handle.write("\n")
+
+
+def load_merger_events(source_folder, model_time=None):
+    """
+    [DOCS-REVIEW] Load merger events, optionally stopping at `model_time`.
+    """
+    path = merger_events_path(source_folder)
+    if not os.path.exists(path):
+        return []
+
+    events = []
+    with open(path) as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Invalid merger event in '{path}' at line {line_number}."
+                ) from error
+
+            required = {
+                "time_myr",
+                "consumed_key",
+                "survivor_key",
+                "consumed_index",
+                "survivor_index",
+                "binding_energy_joule",
+            }
+            missing = required.difference(event)
+            if missing:
+                raise ValueError(
+                    f"Merger event in '{path}' at line {line_number} is missing: "
+                    + ", ".join(sorted(missing))
+                )
+
+            if model_time is not None and event["time_myr"] > model_time.value_in(
+                units.Myr
+            ):
+                continue
+            events.append(event)
+
+    return events
+
+
+def copy_merger_events(source_folder, output_folder):
+    """
+    [DOCS-REVIEW] Copy cumulative merger history into a resumed output segment.
+    """
+    source = merger_events_path(source_folder)
+    destination = merger_events_path(output_folder)
+    if os.path.exists(source) and not os.path.exists(destination):
+        with open(source) as source_handle, open(destination, "w") as destination_handle:
+            destination_handle.write(source_handle.read())
 
 
 def snapshot_filename(snapshot_index, source_folder="dcaf_output", snapshot_basename="stars_"):

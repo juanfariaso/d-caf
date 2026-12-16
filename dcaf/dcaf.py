@@ -32,7 +32,13 @@ from dcaf.utilities.particles import get_key_positions
 from dcaf.analysis.multiples import find_binaries_for_seba
 
 from dcaf.io.restart import get_resume_state
-from dcaf.io.output import get_output_folders, find_snapshot_files
+from dcaf.io.output import (
+    append_merger_event,
+    copy_merger_events,
+    find_snapshot_files,
+    get_output_folders,
+    load_merger_events,
+)
 
 # from dcaf.framework import StarFormationFramework  
 
@@ -275,6 +281,19 @@ class DcafSystem:
                     if not hasattr(stars, "in_seba"):
                         stars.in_seba = np.zeros(len(stars), dtype=bool)
 
+                    if not hasattr(stars, "is_merged"):
+                        stars.is_merged = np.zeros(len(stars), dtype=bool)
+
+                    if not hasattr(stars, "merged_into"):
+                        stars.merged_into = np.full(
+                            len(stars),
+                            np.iinfo(np.uint64).max,
+                            dtype=np.uint64,
+                        )
+
+                    if not hasattr(stars, "merger_time"):
+                        stars.merger_time = -np.ones(len(stars)) | units.Myr
+
             # Make sure output directory exists
             os.makedirs(self.output_folder, exist_ok=True)
 
@@ -301,16 +320,31 @@ class DcafSystem:
                     f"at {self.model_time.in_(units.Myr)}"
                 )
 
-                assert len(self.target_stars) == len(stars), (
-                    "[DCAF][RESUME] Target stars and resumed stars have "
-                    f"different lengths: {len(self.target_stars)} != {len(stars)}"
+                merger_events = load_merger_events(
+                    self.resume_source_folder, self.model_time
+                )
+                self.target_stars.is_active = True
+                self._replay_merger_events(merger_events)
+                copy_merger_events(self.resume_source_folder, self.output_folder)
+
+                active_mask = self.target_stars.is_active
+                active_target_stars = self.target_stars[active_mask]
+                assert len(active_target_stars) == len(stars), (
+                    "[DCAF][RESUME] Active target stars and resumed stars have "
+                    f"different lengths: {len(active_target_stars)} != {len(stars)}. "
+                    "Check merger event persistence."
                 )
 
                 # copy the framework target stars (original) to the current set.
                 # note that both should point to the same set which is the 
                 # authoritative copy.
+                target_keys = np.asarray(self.target_stars.key).copy()
+                for event in merger_events:
+                    target_keys[event["consumed_index"]] = event["consumed_key"]
+                    target_keys[event["survivor_index"]] = event["survivor_key"]
+                target_keys[active_mask] = stars.key
                 self.target_stars = self.target_stars.copy_to_new_particles(
-                    keys=stars.key
+                    keys=target_keys
                 )
                 self.framework.target_stars = self.target_stars
 
@@ -319,20 +353,25 @@ class DcafSystem:
                 # with the advanced stored set.
                 resume_match = stars
 
-                self.target_stars.is_active = True
-                self.target_stars.x = resume_match.x
-                self.target_stars.y = resume_match.y
-                self.target_stars.z = resume_match.z
-                self.target_stars.vx = resume_match.vx
-                self.target_stars.vy = resume_match.vy
-                self.target_stars.vz = resume_match.vz
-                self.target_stars.mass = resume_match.mass
+                active_target_stars = self.target_stars[self.target_stars.is_active]
+                resume_positions = get_key_positions(
+                    resume_match, active_target_stars.key
+                )
+                resume_match = resume_match[resume_positions]
+
+                active_target_stars.x = resume_match.x
+                active_target_stars.y = resume_match.y
+                active_target_stars.z = resume_match.z
+                active_target_stars.vx = resume_match.vx
+                active_target_stars.vy = resume_match.vy
+                active_target_stars.vz = resume_match.vz
+                active_target_stars.mass = resume_match.mass
 
                 if hasattr(stars, "radius"):
-                    self.target_stars.radius = resume_match.radius
+                    active_target_stars.radius = resume_match.radius
 
                 if hasattr(stars, "birth_time"):
-                    self.target_stars.birth_time = resume_match.birth_time
+                    active_target_stars.birth_time = resume_match.birth_time
 
                 if self.stellar_evolution:
                     required_attrs = (
@@ -355,19 +394,19 @@ class DcafSystem:
                             + ", ".join(missing)
                         )
 
-                    self.target_stars.initial_mass = resume_match.initial_mass
-                    self.target_stars.in_seba = resume_match.in_seba
-                    self.target_stars.stellar_type = resume_match.stellar_type
-                    self.target_stars.relative_age = resume_match.relative_age
-                    self.target_stars.relative_mass = resume_match.relative_mass
-                    self.target_stars.core_mass = resume_match.core_mass
-                    self.target_stars.COcore_mass = resume_match.COcore_mass
+                    active_target_stars.initial_mass = resume_match.initial_mass
+                    active_target_stars.in_seba = resume_match.in_seba
+                    active_target_stars.stellar_type = resume_match.stellar_type
+                    active_target_stars.relative_age = resume_match.relative_age
+                    active_target_stars.relative_mass = resume_match.relative_mass
+                    active_target_stars.core_mass = resume_match.core_mass
+                    active_target_stars.COcore_mass = resume_match.COcore_mass
 
-                self.petar_code.particles.add_particles(self.target_stars.copy())
+                self.petar_code.particles.add_particles(active_target_stars.copy())
 
                 if self.stellar_evolution:
                     self.seba_code.evolve_model(self.model_time)
-                    self.seba_code.particles.add_particles(self.target_stars.copy())
+                    self.seba_code.particles.add_particles(active_target_stars.copy())
 
                 # disable formation. We assume star formation is over in the
                 # resume case.
@@ -516,6 +555,23 @@ class DcafSystem:
         remapped by key to the persistent SeBa component particles.
         """
         binaries = find_binaries_for_seba(self.petar_code.particles)
+        binary_states = {}
+        for binary in binaries:
+            child1 = binary.child1
+            child2 = binary.child2
+            total_mass = child1.mass + child2.mass
+            key = tuple(sorted((int(child1.key), int(child2.key))))
+            binary_states[key] = {
+                "position": (
+                    child1.mass * child1.position + child2.mass * child2.position
+                ) / total_mass,
+                "velocity": (
+                    child1.mass * child1.velocity + child2.mass * child2.velocity
+                ) / total_mass,
+                "binding_energy": -G * child1.mass * child2.mass / (
+                    2 * binary.semi_major_axis
+                ),
+            }
         if len(binaries) > 0:
             primary_keys = [binary.child1.key for binary in binaries]
             companion_keys = [binary.child2.key for binary in binaries]
@@ -529,6 +585,121 @@ class DcafSystem:
             binaries.child2 = list(self.seba_code.particles[companion_positions])
 
         binaries.synchronize_to(self.seba_code.binaries)
+        return binary_states
+
+    def _replay_merger_events(self, merger_events):
+        """
+        [DOCS-REVIEW] Restore inactive merger components before resume matching.
+        """
+        for event in merger_events:
+            consumed_index = event["consumed_index"]
+            survivor_index = event["survivor_index"]
+            if not (0 <= consumed_index < len(self.target_stars)):
+                raise ValueError("Merger event consumed_index is outside target_stars.")
+            if not (0 <= survivor_index < len(self.target_stars)):
+                raise ValueError("Merger event survivor_index is outside target_stars.")
+
+            consumed = self.target_stars[consumed_index]
+            consumed.is_active = False
+            consumed.in_seba = False
+            consumed.is_merged = True
+            consumed.merged_into = np.uint64(event["survivor_key"])
+            consumed.merger_time = event["time_myr"] | units.Myr
+
+    def _handle_seba_mergers(self, binary_states):
+        """
+        [DOCS-REVIEW] Remove SeBa-merged components from the resolved system.
+        """
+        for binary_key, state in binary_states.items():
+            component_positions = get_key_positions(
+                self.seba_code.particles, list(binary_key)
+            )
+            components = self.seba_code.particles[component_positions]
+            zero_mass = components.mass == (0 | units.MSun)
+            if not np.any(zero_mass):
+                continue
+            if np.count_nonzero(zero_mass) != 1:
+                raise RuntimeError(
+                    "[DCAF][SEBA] A merged binary must have exactly one "
+                    "zero-mass component."
+                )
+
+            consumed = components[zero_mass][0]
+            survivor = components[~zero_mass][0]
+            consumed_key = int(consumed.key)
+            survivor_key = int(survivor.key)
+
+            target_positions = get_key_positions(
+                self.target_stars, [consumed_key, survivor_key]
+            )
+            consumed_target = self.target_stars[
+                target_positions[0]:target_positions[0] + 1
+            ]
+            survivor_target = self.target_stars[
+                target_positions[1]:target_positions[1] + 1
+            ]
+            if not consumed_target.is_active[0] or not survivor_target.is_active[0]:
+                raise RuntimeError(
+                    "[DCAF][SEBA] Merger components must both be active."
+                )
+
+            petar_positions = get_key_positions(
+                self.petar_code.particles, [consumed_key, survivor_key]
+            )
+            seba_binaries = self.seba_code.binaries
+            matching_binaries = [
+                i for i, binary in enumerate(seba_binaries)
+                if {int(binary.child1.key), int(binary.child2.key)} == set(binary_key)
+            ]
+            if len(matching_binaries) > 1:
+                raise RuntimeError(
+                    "[DCAF][SEBA] Duplicate SeBa binary records for merger."
+                )
+
+            consumed_target.is_active = False
+            consumed_target.in_seba = False
+            consumed_target.is_merged = True
+            consumed_target.merged_into = np.uint64(survivor_key)
+            consumed_target.merger_time = self.model_time
+            consumed_target.mass = 0 | units.MSun
+            survivor_target.position = state["position"]
+            survivor_target.velocity = state["velocity"]
+
+            consumed_petar = self.petar_code.particles[
+                petar_positions[0]:petar_positions[0] + 1
+            ]
+            survivor_petar = self.petar_code.particles[
+                petar_positions[1]:petar_positions[1] + 1
+            ]
+            survivor_petar.position = state["position"]
+            survivor_petar.velocity = state["velocity"]
+            self.petar_code.particles.remove_particles(consumed_petar)
+
+            if matching_binaries:
+                self.seba_code.binaries.remove_particles(
+                    seba_binaries[matching_binaries]
+                )
+            self.seba_code.particles.remove_particles(consumed.as_set())
+
+            self._energy_budgets[3] += state["binding_energy"]
+            append_merger_event(
+                self.output_folder,
+                {
+                    "time_myr": float(self.model_time.value_in(units.Myr)),
+                    "consumed_key": consumed_key,
+                    "survivor_key": survivor_key,
+                    "consumed_index": int(target_positions[0]),
+                    "survivor_index": int(target_positions[1]),
+                    "binding_energy_joule": float(
+                        state["binding_energy"].value_in(units.J)
+                    ),
+                },
+            )
+            self.logger.info(
+                "[DCAF][SEBA] Merged "
+                f"{consumed_key} into {survivor_key} at "
+                f"{self.model_time.in_(units.Myr)}"
+            )
 
     def _setup_bridge(self):
         cfg = self.config["bridge"]
@@ -660,8 +831,9 @@ class DcafSystem:
                     # Sync stellar evolution with petar
                     if self.stellar_evolution and len(self.seba_code.particles) > 0:
                         with self.logger.timing('[DCAF][SeBa] syncing SE'):
-                            self._synchronize_seba_binaries()
+                            binary_states = self._synchronize_seba_binaries()
                             self.seba_code.evolve_model(self.model_time)
+                            self._handle_seba_mergers(binary_states)
 
                             # SeBa ->  target_stars
                             seba_stars = self.seba_code.particles
