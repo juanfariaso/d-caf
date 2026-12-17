@@ -2,6 +2,7 @@ import glob
 import json
 import os
 import re
+import tempfile
 
 from amuse.io import read_set_from_file
 from amuse.units import units
@@ -9,6 +10,10 @@ from amuse.units import units
 
 BINARY_EVENTS_FILENAME = "binary_events.jsonl"
 LEGACY_MERGER_EVENTS_FILENAME = "mergers.jsonl"
+SEBA_RESTART_CHECKPOINT_INTERVAL = 3
+SEBA_RESTART_CHECKPOINT_FILENAME = "seba_restart_{slot}.json"
+SEBA_RESTART_SAFE_CHECKPOINT_FILENAME = "seba_restart_safe.json"
+RESUME_PROVENANCE_FILENAME = "resume_provenance.json"
 
 
 def binary_events_path(source_folder):
@@ -20,6 +25,158 @@ def merger_events_path(source_folder):
     [DOCS-REVIEW] Return the path used by merger histories before binary events.
     """
     return os.path.join(source_folder, LEGACY_MERGER_EVENTS_FILENAME)
+
+
+def seba_restart_checkpoint_path(source_folder, slot):
+    if slot not in (0, 1):
+        raise ValueError("SeBa restart checkpoint slot must be 0 or 1.")
+    return os.path.join(
+        source_folder, SEBA_RESTART_CHECKPOINT_FILENAME.format(slot=slot)
+    )
+
+
+def seba_restart_safe_checkpoint_path(source_folder):
+    return os.path.join(source_folder, SEBA_RESTART_SAFE_CHECKPOINT_FILENAME)
+
+
+def resume_provenance_path(source_folder):
+    return os.path.join(source_folder, RESUME_PROVENANCE_FILENAME)
+
+
+def _write_json_atomically(path, data):
+    directory = os.path.dirname(path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=directory, prefix=".dcaf-", suffix=".tmp", delete=False
+    ) as handle:
+        json.dump(data, handle, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+        temporary_path = handle.name
+    os.replace(temporary_path, path)
+
+
+def write_seba_restart_checkpoint(
+    output_folder, snapshot_index, model_time, binary_records, snapshot_basename
+):
+    """
+    [DOCS-REVIEW] Persist a rotating SeBa restart checkpoint for one snapshot.
+    """
+    checkpoint = {
+        "schema_version": 1,
+        "snapshot_index": int(snapshot_index),
+        "model_time_myr": float(model_time.value_in(units.Myr)),
+        "snapshot_basename": snapshot_basename,
+        "seba_binary_count": len(binary_records),
+        "binary_records": binary_records,
+    }
+    current_path = seba_restart_checkpoint_path(output_folder, 0)
+    previous_path = seba_restart_checkpoint_path(output_folder, 1)
+    temporary_path = os.path.join(output_folder, ".dcaf-seba-restart-new.json")
+    _write_json_atomically(temporary_path, checkpoint)
+    if os.path.exists(current_path):
+        os.replace(current_path, previous_path)
+    os.replace(temporary_path, current_path)
+
+    if len(binary_records) == 0:
+        _write_json_atomically(
+            seba_restart_safe_checkpoint_path(output_folder), checkpoint
+        )
+
+
+def load_seba_restart_checkpoint(source_folder, slot):
+    """
+    [DOCS-REVIEW] Load one SeBa restart checkpoint without accepting its state.
+    """
+    if slot == "safe":
+        path = seba_restart_safe_checkpoint_path(source_folder)
+    else:
+        path = seba_restart_checkpoint_path(source_folder, slot)
+    with open(path) as handle:
+        checkpoint = json.load(handle)
+    required = {
+        "schema_version",
+        "snapshot_index",
+        "model_time_myr",
+        "snapshot_basename",
+        "seba_binary_count",
+        "binary_records",
+    }
+    missing = required.difference(checkpoint)
+    if missing:
+        raise ValueError(
+            f"SeBa restart checkpoint '{path}' is missing: "
+            + ", ".join(sorted(missing))
+        )
+    if checkpoint["schema_version"] != 1:
+        raise ValueError(
+            f"Unsupported SeBa restart checkpoint schema in '{path}'."
+        )
+    if checkpoint["seba_binary_count"] != len(checkpoint["binary_records"]):
+        raise ValueError(
+            f"SeBa restart checkpoint '{path}' has an inconsistent binary count."
+        )
+    checkpoint["path"] = path
+    checkpoint["slot"] = slot
+    return checkpoint
+
+
+def write_resume_provenance(
+    output_folder, parent_folder, parent_snapshot_index, resume_mode
+):
+    """
+    [DOCS-REVIEW] Record the checkpoint lineage of a resumed output segment.
+    """
+    _write_json_atomically(
+        resume_provenance_path(output_folder),
+        {
+            "schema_version": 1,
+            "parent_folder": os.path.basename(
+                os.fspath(parent_folder).rstrip("/")
+            ),
+            "parent_snapshot_index": int(parent_snapshot_index),
+            "resume_mode": resume_mode,
+        },
+    )
+
+
+def get_output_lineage(output_folders, source_folder):
+    """
+    [DOCS-REVIEW] Return the active output lineage with snapshot-index bounds.
+    """
+    folders_by_name = {
+        os.path.basename(os.fspath(folder).rstrip("/")): folder
+        for folder in output_folders
+    }
+    current_folder = source_folder
+    lineage = []
+    maximum_snapshot_index = None
+    seen = set()
+    while current_folder is not None:
+        if current_folder in seen:
+            raise ValueError("Cycle detected in DCAF resume provenance.")
+        seen.add(current_folder)
+        lineage.append((current_folder, maximum_snapshot_index))
+        path = resume_provenance_path(current_folder)
+        if not os.path.exists(path):
+            break
+        with open(path) as handle:
+            provenance = json.load(handle)
+        if provenance.get("schema_version") != 1:
+            raise ValueError(f"Unsupported resume provenance in '{path}'.")
+        parent_name = provenance.get("parent_folder")
+        if parent_name not in folders_by_name:
+            raise FileNotFoundError(
+                f"Resume provenance in '{path}' refers to missing parent "
+                f"folder '{parent_name}'."
+            )
+        maximum_snapshot_index = provenance.get("parent_snapshot_index")
+        if not isinstance(maximum_snapshot_index, int):
+            raise ValueError(
+                f"Resume provenance in '{path}' has no valid parent snapshot index."
+            )
+        current_folder = folders_by_name[parent_name]
+    return lineage
 
 
 def append_binary_event(output_folder, event):
@@ -71,15 +228,19 @@ def load_binary_events(source_folder, model_time=None):
     return events
 
 
-def copy_binary_events(source_folder, output_folder):
+def copy_binary_events(source_folder, output_folder, model_time=None):
     """
     [DOCS-REVIEW] Copy cumulative binary history into a resumed output segment.
     """
     source = binary_events_path(source_folder)
     destination = binary_events_path(output_folder)
     if os.path.exists(source) and not os.path.exists(destination):
-        with open(source) as source_handle, open(destination, "w") as destination_handle:
-            destination_handle.write(source_handle.read())
+        if model_time is None:
+            with open(source) as source_handle, open(destination, "w") as destination_handle:
+                destination_handle.write(source_handle.read())
+        else:
+            for event in load_binary_events(source_folder, model_time):
+                append_binary_event(output_folder, event)
 
 
 def append_merger_event(output_folder, event):
@@ -144,15 +305,15 @@ def load_merger_events(source_folder, model_time=None):
     return merger_events
 
 
-def copy_merger_events(source_folder, output_folder):
+def copy_merger_events(source_folder, output_folder, model_time=None):
     """
     [DOCS-REVIEW] Copy shared binary history into a resumed output segment.
     """
-    copy_binary_events(source_folder, output_folder)
+    copy_binary_events(source_folder, output_folder, model_time=model_time)
     destination = binary_events_path(output_folder)
     if os.path.exists(destination):
         return
-    for event in load_merger_events(source_folder):
+    for event in load_merger_events(source_folder, model_time=model_time):
         append_binary_event(output_folder, event)
 
 

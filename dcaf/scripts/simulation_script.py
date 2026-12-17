@@ -97,6 +97,7 @@ def main(
     dry_run=False,
     field_binaries=False,
     resume=False,
+    approximate_binary_resume=False,
     stellar_evolution=False,
     metallicity = 0.02,
 ):
@@ -231,7 +232,8 @@ def main(
         stellar_evolution=stellar_evolution,
         track_background_gas_energy=track_background_gas_energy,
         stars_per_worker=stars_per_worker,
-        resume=resume
+        resume=resume,
+        approximate_binary_resume=approximate_binary_resume,
     )
 
     dt_out_nbody = 2**round(np.log2(dt_out / converter.to_si(1.0 | nbody_system.time))) | nbody_system.time
@@ -272,6 +274,7 @@ PARAMETER_SPECS = {
     "test_background": {"cast": bool},
     "field_binaries": {"cast": bool},
     "dry_run": {"cast": bool},
+    "approximate_binary_resume": {"cast": bool},
     "stellar_evolution" : {"cast":bool},
     "metallicity" : {"cast": float},
 }
@@ -304,6 +307,7 @@ def get_default_params():
         dry_run=False,
         field_binaries=False,
         resume=False,
+        approximate_binary_resume=False,
         stellar_evolution = False,
         metallicity = 0.02,
     )
@@ -345,6 +349,11 @@ def build_parser():
     p = argparse.ArgumentParser(description="DCAF parametric Plummer background run (YAML-capable).")
     p.add_argument("--config", type=str, default=None, help="YAML config file")
     p.add_argument("--resume", action="store_true", help="Resume from current folder using config.yaml (or --config)")
+    p.add_argument(
+        "--approximate-binary-resume",
+        action="store_true",
+        help="Allow approximate SeBa binary reconstruction on resume.",
+    )
 
     p.add_argument("--seed_index", type=int, default=None)
     p.add_argument("--tff", type=float, default=None, help="optional target cloud free-fall time [Myr]")
@@ -427,6 +436,8 @@ def parse_args():
             params["track_background_gas_energy"] = True
         if a.dry_run:
             params["dry_run"] = True
+        if a.approximate_binary_resume:
+            params["approximate_binary_resume"] = True
 
         return params
 
@@ -442,6 +453,7 @@ def parse_args():
     if a.test_background: params["test_background"] = True
     if a.track_background_gas_energy: params["track_background_gas_energy"] = True
     if a.field_binaries: params["field_binaries"] = True
+    if a.approximate_binary_resume: params["approximate_binary_resume"] = True
     if a.stellar_evolution : params["stellar_evolution"] = True
     if a.dry_run: params["dry_run"] = True
 

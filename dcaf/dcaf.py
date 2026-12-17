@@ -40,8 +40,12 @@ from dcaf.io.output import (
     append_merger_event,
     copy_merger_events,
     find_snapshot_files,
+    get_output_lineage,
     get_output_folders,
     load_merger_events,
+    SEBA_RESTART_CHECKPOINT_INTERVAL,
+    write_resume_provenance,
+    write_seba_restart_checkpoint,
 )
 
 # from dcaf.framework import StarFormationFramework  
@@ -59,16 +63,19 @@ class DcafSystem:
         stars_per_worker = None,
         workers_step = 5,
         stellar_evolution = False,
-        resume = False
+        resume = False,
+        approximate_binary_resume = False,
     ):
         base_output_folder = output_folder.rstrip("/")
         if base_output_folder == "":
             base_output_folder = "."
+        self.base_output_folder = base_output_folder
 
         self.snapshot_basename = "stars_"
         reuse_empty_output_folder = False
 
         self.stellar_evolution = stellar_evolution
+        self.approximate_binary_resume = approximate_binary_resume
         if self.stellar_evolution and not SEBA_INSTALLED:
             raise ImportError("SeBa not installed. We can not start stellar evolution")
 
@@ -84,6 +91,7 @@ class DcafSystem:
             if len(latest_snapshots) > 0:
                 seg = len(folders)
                 self.resume_source_folder = latest_folder
+                self._resume_branch_folder = latest_folder
                 self.output_folder = f"{base_output_folder}_{seg}"
             else:
                 if len(folders) < 2:
@@ -103,6 +111,7 @@ class DcafSystem:
                     )
                 seg = len(folders) - 1
                 self.resume_source_folder = previous_folder
+                self._resume_branch_folder = previous_folder
                 self.output_folder = latest_folder
                 reuse_empty_output_folder = True
         else:
@@ -112,6 +121,7 @@ class DcafSystem:
         #where to get the old data
         if not self.resume:
             self.resume_source_folder = None
+            self._resume_branch_folder = None
 
         self.config = config or get_default_configuration()
         self.workers_step = workers_step # how many workers to increase
@@ -306,11 +316,24 @@ class DcafSystem:
             # Resume branch
             # ------------------------------------------------------------
             if self.resume:
-                state = get_resume_state(
-                    framework=self.framework,
-                    source_folder=self.resume_source_folder,
-                    snapshot_basename=self.snapshot_basename,
-                )
+                if self.stellar_evolution:
+                    output_folders = get_output_folders(self.base_output_folder)
+                    checkpoint_lineage = get_output_lineage(
+                        output_folders, self._resume_branch_folder
+                    )
+                    state = get_resume_state(
+                        framework=self.framework,
+                        snapshot_basename=self.snapshot_basename,
+                        checkpoint_lineage=checkpoint_lineage,
+                        approximate_binary_resume=self.approximate_binary_resume,
+                    )
+                else:
+                    state = get_resume_state(
+                        framework=self.framework,
+                        source_folder=self.resume_source_folder,
+                        snapshot_basename=self.snapshot_basename,
+                    )
+                self.resume_source_folder = state["source_folder"]
 
                 self.logger.info(
                     f"[DCAF] Resume source folder: {state['source_folder']}"
@@ -324,13 +347,22 @@ class DcafSystem:
                     f"[DCAF] Resuming from snapshot {snapshot_index:03d} "
                     f"at {self.model_time.in_(units.Myr)}"
                 )
+                for error in state.get("checkpoint_errors", []):
+                    self.logger.warning(
+                        "[DCAF][SEBA] Ignored invalid restart checkpoint: "
+                        + error
+                    )
 
                 merger_events = load_merger_events(
                     self.resume_source_folder, self.model_time
                 )
                 self.target_stars.is_active = True
                 self._replay_merger_events(merger_events)
-                copy_merger_events(self.resume_source_folder, self.output_folder)
+                copy_merger_events(
+                    self.resume_source_folder,
+                    self.output_folder,
+                    model_time=self.model_time,
+                )
 
                 active_mask = self.target_stars.is_active
                 active_target_stars = self.target_stars[active_mask]
@@ -412,6 +444,87 @@ class DcafSystem:
                 if self.stellar_evolution:
                     self.seba_code.evolve_model(self.model_time)
                     self.seba_code.particles.add_particles(active_target_stars.copy())
+                    checkpoint = state["seba_checkpoint"]
+                    binary_records = checkpoint["binary_records"]
+                    if binary_records and not self.approximate_binary_resume:
+                        raise RuntimeError(
+                            "[DCAF][SEBA] Strict resume selected a checkpoint "
+                            "with active binaries."
+                        )
+                    if binary_records:
+                        restored_binaries = Particles(len(binary_records))
+                        component_keys = np.asarray(
+                            [record["component_keys"] for record in binary_records],
+                            dtype=np.uint64,
+                        )
+                        if component_keys.shape != (len(binary_records), 2):
+                            raise ValueError(
+                                "[DCAF][SEBA] Invalid component keys in restart "
+                                "checkpoint."
+                            )
+                        if len(np.unique(component_keys)) != component_keys.size:
+                            raise ValueError(
+                                "[DCAF][SEBA] Restart checkpoint reuses a binary "
+                                "component."
+                            )
+                        primary_positions = get_key_positions(
+                            self.seba_code.particles, component_keys[:, 0]
+                        )
+                        companion_positions = get_key_positions(
+                            self.seba_code.particles, component_keys[:, 1]
+                        )
+                        restored_binaries.child1 = list(
+                            self.seba_code.particles[primary_positions]
+                        )
+                        restored_binaries.child2 = list(
+                            self.seba_code.particles[companion_positions]
+                        )
+                        restored_binaries.semi_major_axis = [
+                            record["semi_major_axis_au"]
+                            for record in binary_records
+                        ] | units.AU
+                        restored_binaries.eccentricity = np.asarray(
+                            [record["eccentricity"] for record in binary_records]
+                        )
+                        added_binaries = self.seba_code.binaries.add_particles(
+                            restored_binaries
+                        )
+                        for binary in added_binaries:
+                            pair = tuple(
+                                sorted(
+                                    (int(binary.child1.key), int(binary.child2.key))
+                                )
+                            )
+                            position = np.where(
+                                np.all(component_keys == pair, axis=1)
+                            )[0]
+                            if len(position) != 1:
+                                raise RuntimeError(
+                                    "[DCAF][SEBA] Could not match a restored binary "
+                                    "to its checkpoint record."
+                                )
+                            record = binary_records[position[0]]
+                            self._seba_binary_registry[pair] = {
+                                "seba_binary_key": int(binary.key),
+                                "semi_major_axis": record["semi_major_axis_au"]
+                                | units.AU,
+                                "eccentricity": record["eccentricity"],
+                            }
+                        self.logger.warning(
+                            "[DCAF][SEBA] Approximate binary resume recreated "
+                            f"{len(binary_records)} SeBa binaries from a checkpoint. "
+                            "Their internal SeBa binary-evolution state was reset."
+                        )
+                    write_resume_provenance(
+                        self.output_folder,
+                        self.resume_source_folder,
+                        snapshot_index,
+                        (
+                            "approximate_binary"
+                            if self.approximate_binary_resume
+                            else "strict"
+                        ),
+                    )
 
                 # disable formation. We assume star formation is over in the
                 # resume case.
@@ -1276,7 +1389,8 @@ class DcafSystem:
                 f"[DCAF] [WRITING OUTPUT] Snap: {self.__current_snapshot}, "
                 f"Time {self.model_time.in_(units.Myr)} *************"
             )
-            filename = os.path.join(self.output_folder, f"{self.snapshot_basename}{self.__current_snapshot:03d}")
+            snapshot_index = self.__current_snapshot
+            filename = os.path.join(self.output_folder, f"{self.snapshot_basename}{snapshot_index:03d}")
 
             stars = self.formed_stars
             stars.collection_attributes.model_time = self.model_time
@@ -1285,6 +1399,43 @@ class DcafSystem:
             )
             write_set_to_file(stars, filename + ".amuse", format='amuse')
             self.__current_snapshot += 1
+
+            if (
+                self.stellar_evolution
+                and snapshot_index % SEBA_RESTART_CHECKPOINT_INTERVAL == 0
+            ):
+                binary_records = []
+                for binary in self.seba_code.binaries:
+                    component_keys = tuple(
+                        sorted((int(binary.child1.key), int(binary.child2.key)))
+                    )
+                    registry_state = self._seba_binary_registry.get(component_keys)
+                    if registry_state is None:
+                        raise RuntimeError(
+                            "[DCAF][SEBA] A SeBa binary is missing from the "
+                            "restart registry."
+                        )
+                    binary_records.append(
+                        {
+                            "component_keys": list(component_keys),
+                            "semi_major_axis_au": float(
+                                registry_state["semi_major_axis"].value_in(units.AU)
+                            ),
+                            "eccentricity": float(registry_state["eccentricity"]),
+                            "age_myr": float(binary.age.value_in(units.Myr)),
+                            "binary_type": int(binary.binary_type),
+                            "mass_transfer_type": int(
+                                binary.mass_transfer_type
+                            ),
+                        }
+                    )
+                write_seba_restart_checkpoint(
+                    self.output_folder,
+                    snapshot_index,
+                    self.model_time,
+                    binary_records,
+                    self.snapshot_basename,
+                )
 
             if self.framework.background_gas and hasattr(self.framework.background_gas, 'write_output'):
                 self.framework.background_gas.write_output()
